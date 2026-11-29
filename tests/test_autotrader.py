@@ -328,9 +328,10 @@ class SessionTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir)
 
-    def run_day(self, broker, clock, hooks):
+    def run_day(self, broker, clock, hooks, close_at=None):
         """hooks: {time -> callable(broker, session)} fired once when the clock passes that time."""
-        s = at.Session(broker, self.cfg, self.auto, self.paths, True, now_fn=clock, sleep_fn=clock.sleep)
+        s = at.Session(broker, self.cfg, self.auto, self.paths, True, now_fn=clock, sleep_fn=clock.sleep,
+                       close_at=close_at)
         fired = set()
         real_sleep = clock.sleep
 
@@ -454,6 +455,78 @@ class SessionTest(unittest.TestCase):
         self.assertIn("not confirmed filled after %d s; still watching it" % at.CONFIRM_WAIT_SECONDS, log)
         self.assertNotIn("check the fills by hand", log)
         self.assertIn("0 entries + 1 carried over", log)
+
+    def test_an_early_close_moves_flat_by_up(self):
+        # 2026-11-27: the exchange closed at 13:00, flat-by stayed at 15:55, the closes were queued for the
+        # next open and three positions sat over the weekend without stops.
+        broker = FakeBroker({"TSLA": TSLA})
+        clock = Clock(t(9, 46))
+        s = self.run_day(broker, clock, {t(10, 16): lambda b, s: b.fill(s.trades["TSLA"]["order_id"], 364.20)},
+                         close_at=t(13, 0))
+        self.assertEqual(s.flat_by, t(12, 55))
+        self.assertEqual(broker.closed, ["TSLA"])
+        self.assertEqual(s.trades["TSLA"]["exit_by"], "flatten")
+        self.assertLess(clock.now, t(13, 0))
+        sell = at.read_json(self.paths.broker_log)["orders"][-1]
+        self.assertEqual(sell["side"], "sell")
+        self.assertLess(sell["at"], at.ny_iso(t(13, 0)))
+
+    def test_a_normal_close_or_another_days_close_leaves_flat_by_alone(self):
+        mk = lambda c: at.Session(FakeBroker({}), self.cfg, self.auto, self.paths, True, now_fn=Clock(t(9, 31)), close_at=c)
+        self.assertEqual(mk(None).flat_by, t(15, 55))
+        self.assertEqual(mk(t(16, 0)).flat_by, t(15, 55))
+        self.assertEqual(mk(t(16, 0) + dt.timedelta(days=1)).flat_by, t(15, 55))
+        self.assertEqual(at.todays_close({"now": t(9, 31), "next_close": t(13, 0)}), t(13, 0))
+        self.assertIsNone(at.todays_close({"now": t(16, 30), "next_close": t(16, 0) + dt.timedelta(days=1)}))
+
+    def earlier_day(self, broker, status):
+        """Yesterday's TSLA trade whose close order was sent after the close and never confirmed."""
+        o = broker._new("TSLA", "sell", 8.0, "market", status)
+        prev = (DAY - dt.timedelta(days=1)).isoformat()
+        at.write_json(self.paths.state, {prev: {"TSLA": {
+            "order_id": "old", "qty": 8, "filled_qty": 8.0, "entry_filled": True, "entry_price": 350.0, "max_loss": 20.0,
+            "exit_filled": False, "close_order_id": o["id"], "close_why": "flat by"}}})
+        self.auto["symbols"] = ["AAPL"]
+        return o, prev
+
+    def test_a_close_order_of_an_earlier_day_that_filled_at_the_open_is_recorded(self):
+        broker = FakeBroker({"AAPL": AAPL})
+        o, prev = self.earlier_day(broker, "accepted")
+        o["status"], o["filled_qty"], o["filled_avg_price"] = "filled", 8.0, 355.0
+        s = self.run_day(broker, Clock(t(9, 31)), {})
+        old = s.state[prev]["TSLA"]
+        self.assertTrue(old["exit_filled"])
+        self.assertEqual((old["exit_price"], old["exit_by"], old["exit_date"]), (355.0, "flatten", DAY.isoformat()))
+        self.assertNotIn("close_order_id", old)
+        self.assertNotIn("TSLA", s.trades)
+        sells = [r for r in at.read_json(self.paths.broker_log)["orders"] if r.get("side") == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual((sells[0]["symbol"], sells[0]["qty"], sells[0]["price"], sells[0]["date"], sells[0]["note"]),
+                         ("TSLA", "8", 355.0, DAY.isoformat(), "close order of %s" % prev))
+        self.assertEqual(broker.closed, [])
+
+    def test_a_close_order_of_an_earlier_day_still_pending_is_watched_not_sent_again(self):
+        broker = FakeBroker({"AAPL": AAPL})
+        o, prev = self.earlier_day(broker, "accepted")
+        broker.pos["TSLA"] = [8.0, 350.0]
+        s = self.run_day(broker, Clock(t(9, 31)), {t(9, 34): lambda b, s: b.fill(o["id"], 356.0)})
+        self.assertEqual(broker.closed, [])                       # the queued order did the job
+        self.assertEqual(s.state[prev]["TSLA"]["carried_to"], DAY.isoformat())
+        self.assertTrue(s.trades["TSLA"]["exit_filled"])
+        sells = [r for r in at.read_json(self.paths.broker_log)["orders"] if r.get("side") == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual((sells[0]["symbol"], sells[0]["price"]), ("TSLA", 356.0))
+        self.assertLess(sells[0]["at"], at.ny_iso(t(9, 40)))
+
+    def test_a_canceled_close_order_of_an_earlier_day_leaves_the_position_to_carried_over(self):
+        broker = FakeBroker({"AAPL": AAPL})
+        o, prev = self.earlier_day(broker, "canceled")
+        broker.pos["TSLA"] = [8.0, 350.0]
+        s = self.run_day(broker, Clock(t(9, 31)), {})
+        self.assertEqual(broker.closed, ["TSLA"])
+        self.assertNotIn("close_order_id", s.state[prev]["TSLA"])
+        sells = [r for r in at.read_json(self.paths.broker_log)["orders"] if r.get("side") == "sell"]
+        self.assertEqual([(r["symbol"], r["note"]) for r in sells], [("TSLA", "carried over")])
 
     def three(self, **kw):
         """Three symbols that all break out on the same bar."""
