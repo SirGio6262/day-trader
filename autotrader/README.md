@@ -143,7 +143,11 @@ sudo systemctl status day-trader
 ```
 
 The daemon sleeps until 09:45 on each trading day (it asks Alpaca's clock,
-so holidays are handled), runs the session, and sleeps again. Logs:
+so holidays are handled), runs the session, and sleeps again. On a day the
+exchange closes early (13:00), flat-by moves up to keep its distance from
+the real close: 15:55 becomes 12:55. A close order of an earlier day that
+never confirmed is followed up at the start of the next session, so its
+fill reaches the journal. Logs:
 `trader/state/autotrader.log` (every decision) and
 `trader/state/autotrader.out` (the process). Telegram: a message at the
 start, at every order, every fill, the flatten, and the journal report.

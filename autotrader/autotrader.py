@@ -17,7 +17,8 @@ shape trader-broker uses, so /trader-journal reads it unchanged. The rule:
      trader/config.json: max loss per trade, position cap, max order, cash
      after the buffer. The risk check applies the rest: the daily loss limit,
      trades per day, the entry window, the blocked list, reward to risk.
-  5. Anything still open at `flat_by` (15:55) is closed at market.
+  5. Anything still open at `flat_by` (15:55) is closed at market. On a day the exchange closes early
+     (13:00), flat-by moves up to keep the same distance from the real close (12:55).
   6. A file named trader/STOP stops new entries and flattens at once.
 
 It never shorts, never trades options or crypto, never adds to a position,
@@ -537,7 +538,7 @@ class Session:
     """One trading day. `broker` is an Alpaca or a fake with the same methods;
     `now_fn` and `sleep_fn` are injectable so a whole day runs in a test."""
 
-    def __init__(self, broker, cfg, auto, paths, paper, now_fn=now_ny, sleep_fn=time.sleep):
+    def __init__(self, broker, cfg, auto, paths, paper, now_fn=now_ny, sleep_fn=time.sleep, close_at=None):
         self.b, self.cfg, self.auto, self.paths, self.paper = broker, cfg, auto, paths, paper
         self.now_fn, self.sleep_fn = now_fn, sleep_fn
         self.day = now_fn().date()
@@ -545,8 +546,16 @@ class Session:
         self.open = at_time(self.day, "09:30")
         self.entry_from = at_time(self.day, auto["entry_from"])
         self.entry_until = at_time(self.day, auto["entry_until"])
+        # `close_at` is today's close from the broker's clock. On an early close (13:00 on the day after
+        # Thanksgiving, on Christmas Eve) flat-by keeps its distance from the close: 15:55 becomes 12:55.
+        # 2026-11-27: flat-by stayed at 15:55, the closes went out after the 13:00 close and three positions
+        # sat over the weekend with their stops canceled.
         self.flat_by = at_time(self.day, cfg.get("flat_by", "15:55"))
         self.close = at_time(self.day, "16:00")
+        if close_at is not None and close_at.date() == self.day and close_at < self.close:
+            self.flat_by = min(self.flat_by, close_at - max(self.close - self.flat_by, dt.timedelta(minutes=1)))
+            self.close = close_at
+        self.entry_until = min(self.entry_until, self.flat_by)
         self.state = read_json(paths.state) or {}
         self.trades = self.state.setdefault(self.date, {})   # symbol -> dict
         self.prev_close = None      # symbol -> yesterday's close, fetched once, for the gap feature
@@ -893,6 +902,39 @@ class Session:
                 self.say("%s: close-all gave no order (%s). Close it by hand." % (sym, orders.get(sym)))
         self.confirm_closes(closing, now, why + ", close-all")
 
+    def follow_up_earlier(self, now):
+        """A close order of an earlier day that never confirmed (sent after the close, so it fills at the next
+        open): record its fill, or keep watching it under today's date. Without this the sell never reaches
+        the journal, because a session only polls its own trades."""
+        for date in sorted(d for d in self.state if d < self.date):
+            for sym, t in self.state[date].items():
+                if not isinstance(t, dict) or not t.get("close_order_id") or t.get("exit_filled") or sym in self.trades:
+                    continue
+                try:
+                    o = self.b.order(t["close_order_id"])
+                except Exception as e:
+                    self.say("%s: could not read close order %s of %s: %s" % (sym, t["close_order_id"], date, e))
+                    continue
+                why = "close order of %s" % date
+                if o["status"] == "filled" and o["filled_avg_price"]:
+                    t["exit_filled"], t["exit_price"], t["exit_by"] = True, o["filled_avg_price"], "flatten"
+                    t["exit_date"] = self.date
+                    t.pop("close_order_id", None)
+                    log_fill(self.paths, now, self.date, sym, "sell", int(o["filled_qty"]), o["filled_avg_price"], note=why)
+                    self.say("%s: %s filled at %.2f, P&L $%.2f" % (sym, why, o["filled_avg_price"],
+                                                                 (o["filled_avg_price"] - t["entry_price"]) * o["filled_qty"]))
+                elif o["status"] in ("canceled", "expired", "rejected"):
+                    t.pop("close_order_id", None)
+                    self.say("%s: %s was %s; a position still there is closed as carried over" % (sym, why, o["status"]))
+                else:
+                    qty = t.get("filled_qty", t["qty"])
+                    self.trades[sym] = {"order_id": "carried", "qty": qty, "filled_qty": qty, "entry_filled": True,
+                                        "entry_price": t["entry_price"], "max_loss": 0.0, "exit_filled": False,
+                                        "close_order_id": t.pop("close_order_id"), "close_why": why}
+                    t["carried_to"] = self.date
+                    self.say("%s: %s is still %s; watching it" % (sym, why, o["status"]))
+                self.save()
+
     def close_leftovers(self, now):
         """A position this session did not open (a failed flatten, a buy by hand) breaks flat-by: close it first."""
         try:
@@ -919,6 +961,7 @@ class Session:
                  % (self.date, "PAPER" if self.paper else "LIVE", len(self.auto["symbols"]), self.auto["entry_from"],
                     self.auto["entry_until"], hm(self.flat_by),
                     (", market filter %s on %s" % (mf, self.auto.get("market_symbol", "SPY"))) if mf else ""))
+        self.follow_up_earlier(self.now_fn())
         self.close_leftovers(self.now_fn())
         while True:
             now = self.now_fn()
@@ -1004,8 +1047,13 @@ def cmd_day(a, paths):
     if not c["is_open"] and c["next_open"].date() != c["now"].date():
         print("the market is closed today (next open %s); nothing to do" % c["next_open"].strftime("%Y-%m-%d %H:%M"))
         return 0
-    Session(b, cfg, auto, paths, paper).run()
+    Session(b, cfg, auto, paths, paper, close_at=todays_close(c)).run()
     return 0
+
+
+def todays_close(c):
+    """Today's close from the broker's clock, or None when the next close is on another day."""
+    return c["next_close"] if c["next_close"].date() == c["now"].date() else None
 
 
 def session_start(day, auto):
@@ -1041,7 +1089,7 @@ def cmd_daemon(a, paths):
             action, target = daemon_plan(now, c["is_open"], c["next_open"], auto, ran)
             if action == "run":
                 ran = now.date()
-                Session(b, cfg, auto, paths, paper).run()
+                Session(b, cfg, auto, paths, paper, close_at=todays_close(c)).run()
             wait = max(30.0, (target - now_ny()).total_seconds())
             notify(paths, "daemon: sleeping %.0f min until %s" % (wait / 60, target.strftime("%Y-%m-%d %H:%M")), quiet=True)
             time.sleep(min(wait, 1800))
@@ -1057,6 +1105,7 @@ def cmd_flatten(a, paths):
     paper = paper_mode(cfg)
     b = Alpaca(paper, auto["feed"])
     s = Session(b, cfg, auto, paths, paper)
+    s.follow_up_earlier(s.now_fn())
     for p in b.positions():
         if p["symbol"] not in s.trades:
             s.trades[p["symbol"]] = {"order_id": "manual", "qty": p["qty"], "entry_filled": True,
