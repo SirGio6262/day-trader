@@ -46,9 +46,11 @@ class FakeBroker:
     many reads of the order, like Alpaca's paper engine at the open on 2026-10-30 (up to 2 min 42 s)."""
 
     def __init__(self, bars, cash=5000.0, cancel_lag=0, broken_qty_available=False, refuse_close=(), close_lag=0,
-                 prev_closes=None):
+                 prev_closes=None, daily=None):
         self.all_bars = bars
         self.prev = prev_closes or {}
+        self.daily = daily          # daily closes of the market symbol; an Exception instance is raised
+        self.daily_calls = 0
         self.cash = cash
         self.cancel_lag = cancel_lag
         self.close_lag = close_lag
@@ -71,6 +73,12 @@ class FakeBroker:
 
     def prev_closes(self, symbols, day):
         return {s: self.prev[s] for s in symbols if s in self.prev}
+
+    def daily_closes(self, symbol, day, sessions=200):
+        self.daily_calls += 1
+        if isinstance(self.daily, Exception):
+            raise self.daily
+        return list(self.daily or [])
 
     def _new(self, symbol, side, qty, typ, status="new"):
         self.n += 1
@@ -193,6 +201,19 @@ class Clock:
 
 
 class RuleTest(unittest.TestCase):
+    def test_trend_check(self):
+        up, down = [100.0] * 199 + [101.0], [100.0] * 199 + [99.0]
+        self.assertEqual(at.trend_check("", down), ("ok", None))
+        self.assertEqual(at.trend_check("spy_below_sma200", up)[0], "ok")
+        verdict, why = at.trend_check("spy_below_sma200", down)
+        self.assertEqual(verdict, "skip")
+        self.assertIn("SPY closed 99.00, under its 200-day average 100.00", why)
+        self.assertEqual(at.trend_check("spy_below_sma200", [100.0] * 200)[0], "ok")       # on the average is not under it
+        self.assertEqual(at.trend_check("spy_below_sma200", [1.0] * 300 + up)[0], "ok")    # only the last 200 count
+        verdict, why = at.trend_check("spy_below_sma200", up[:150])
+        self.assertEqual(verdict, "skip")                                                 # too little history: no trading
+        self.assertIn("150 daily closes", why)
+
     def test_opening_range_needs_all_bars(self):
         self.assertIsNone(at.opening_range(TSLA[:2], 15, t(9, 30)))
         orr = at.opening_range(TSLA, 15, t(9, 30))
@@ -399,6 +420,42 @@ class SessionTest(unittest.TestCase):
         clock = Clock(t(9, 46))
         self.run_day(broker, clock, {t(10, 16): lambda b, s: b.fill(s.trades["TSLA"]["order_id"], 364.20),
                                      t(11, 0): lambda b, s: b.fill(b.orders[s.trades["TSLA"]["order_id"]]["legs"][0]["id"], 370.04)})
+        self.assertEqual([x[0] for x in broker.submitted], ["TSLA"])
+
+    def test_trend_filter_places_nothing_while_spy_is_under_its_200_day_average(self):
+        self.auto.update({"trend_filter": "spy_below_sma200", "market_symbol": "SPY"})
+        broker = FakeBroker({"TSLA": TSLA, "AAPL": AAPL}, daily=[700.0] * 199 + [690.0])
+        clock = Clock(t(9, 46))
+        s = self.run_day(broker, clock, {})
+        self.assertEqual(broker.submitted, [])
+        self.assertEqual(s.trades, {})                    # no symbol is marked: the whole day is off
+        self.assertEqual(broker.daily_calls, 1)           # read once, not on every poll
+        self.assertLess(clock.now, t(10, 40))             # the day ends with the entry window
+        with open(self.paths.log) as fh:
+            log = fh.read()
+        self.assertIn("NO ENTRIES TODAY (trend filter: SPY closed 690.00, under its 200-day average 699.95)", log)
+
+    def test_trend_filter_lets_the_day_run_above_the_average(self):
+        self.auto.update({"trend_filter": "spy_below_sma200"})
+        broker = FakeBroker({"TSLA": TSLA, "AAPL": AAPL}, daily=[700.0] * 199 + [710.0])
+        self.run_day(broker, Clock(t(9, 46)), {t(10, 16): lambda b, s: b.fill(s.trades["TSLA"]["order_id"], 364.20),
+                                               t(11, 0): lambda b, s: b.fill(b.orders[s.trades["TSLA"]["order_id"]]["legs"][0]["id"], 370.04)})
+        self.assertEqual([x[0] for x in broker.submitted], ["TSLA"])
+
+    def test_trend_filter_fails_closed_when_the_closes_cannot_be_read(self):
+        self.auto.update({"trend_filter": "spy_below_sma200"})
+        broker = FakeBroker({"TSLA": TSLA, "AAPL": AAPL}, daily=RuntimeError("no data"))
+        s = self.run_day(broker, Clock(t(9, 46)), {})
+        self.assertEqual(broker.submitted, [])
+        self.assertGreater(broker.daily_calls, 1)         # tried again on later polls
+        with open(self.paths.log) as fh:
+            self.assertEqual(fh.read().count("cannot read the daily closes"), 1)
+
+    def test_trend_filter_off_never_asks_for_daily_closes(self):
+        broker = FakeBroker({"TSLA": TSLA, "AAPL": AAPL}, daily=[700.0] * 199 + [690.0])
+        self.run_day(broker, Clock(t(9, 46)), {t(10, 16): lambda b, s: b.fill(s.trades["TSLA"]["order_id"], 364.20),
+                                               t(11, 0): lambda b, s: b.fill(b.orders[s.trades["TSLA"]["order_id"]]["legs"][0]["id"], 370.04)})
+        self.assertEqual(broker.daily_calls, 0)
         self.assertEqual([x[0] for x in broker.submitted], ["TSLA"])
 
     def test_flat_by_closes_what_is_still_open(self):
@@ -672,6 +729,11 @@ class SessionTest(unittest.TestCase):
                 at.load_config(self.paths)
         cfg = dict(self.cfg)
         cfg["autotrader"] = {"market_filter": "spy_vibes"}
+        at.write_json(self.paths.config, cfg)
+        with self.assertRaises(at.AutoError):
+            at.load_config(self.paths)
+        cfg = dict(self.cfg)
+        cfg["autotrader"] = {"trend_filter": "bull_vibes"}
         at.write_json(self.paths.config, cfg)
         with self.assertRaises(at.AutoError):
             at.load_config(self.paths)

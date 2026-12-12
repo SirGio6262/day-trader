@@ -20,6 +20,8 @@ shape trader-broker uses, so /trader-journal reads it unchanged. The rule:
   5. Anything still open at `flat_by` (15:55) is closed at market. On a day the exchange closes early
      (13:00), flat-by moves up to keep the same distance from the real close (12:55).
   6. A file named trader/STOP stops new entries and flattens at once.
+  7. With `trend_filter` set to "spy_below_sma200" there are no entries at all on a day when the market
+     symbol's last daily close is under its 200-day average: long only, so only in an uptrend.
 
 It never shorts, never trades options or crypto, never adds to a position,
 never moves a stop. Paper unless trader/config.json AND the environment both
@@ -71,9 +73,16 @@ DEFAULTS = {
     # averaged -0.079 R, the rest +0.039 R (day-bootstrap difference -0.118, z -2.6, same sign in all 7 years).
     "market_filter": "",
     "market_symbol": "SPY",
+    # "spy_below_sma200": no entries at all on a day when the market symbol's last daily close is under the
+    # mean of its last 200 daily closes. Off ("") by default. Sergey's rule of 2026-12-11: a long-only rule
+    # trades only in a confirmed uptrend; in a bear trend it stands aside. Read once a day, before the first
+    # scan; if the daily closes cannot be read, there are no entries (the filter fails closed).
+    "trend_filter": "",
 }
 
 MARKET_FILTERS = ("", "spy_below_range_low")
+TREND_FILTERS = ("", "spy_below_sma200")
+TREND_SESSIONS = 200
 
 
 DONE = ("filled", "canceled", "expired", "rejected")   # order states that hold no shares
@@ -162,6 +171,9 @@ def load_config(paths):
     auto["market_filter"] = auto.get("market_filter") or ""
     if auto["market_filter"] not in MARKET_FILTERS:
         raise AutoError("unknown market_filter %r; known: %s" % (auto["market_filter"], ", ".join(f for f in MARKET_FILTERS if f)))
+    auto["trend_filter"] = auto.get("trend_filter") or ""
+    if auto["trend_filter"] not in TREND_FILTERS:
+        raise AutoError("unknown trend_filter %r; known: %s" % (auto["trend_filter"], ", ".join(f for f in TREND_FILTERS if f)))
     auto["market_symbol"] = str(auto.get("market_symbol") or "SPY").upper()
     return cfg, auto
 
@@ -228,6 +240,20 @@ def market_check(mode, market_bars, bar_t, or_minutes, session_open):
     if mode == "spy_below_range_low" and mb["c"] < orr["low"]:
         return "skip", "market filter: the market closed %.2f at %s, below its range low %.2f" % (mb["c"], hm(bar_t), orr["low"])
     return "ok", None
+
+
+def trend_check(mode, closes, symbol="SPY"):
+    """("ok" | "skip", reason) for the whole day. `closes` are the market symbol's daily closes of the sessions
+    before today, oldest first. Under the mean of the last 200 the trend is down and a long-only rule does not
+    trade; a close exactly on the mean is not under it. Too few closes is a skip: the filter fails closed."""
+    if not mode:
+        return "ok", None
+    if len(closes) < TREND_SESSIONS:
+        return "skip", "trend filter: %d daily closes of %s, %d needed" % (len(closes), symbol, TREND_SESSIONS)
+    sma, last = sum(closes[-TREND_SESSIONS:]) / TREND_SESSIONS, closes[-1]
+    if mode == "spy_below_sma200" and last < sma:
+        return "skip", "trend filter: %s closed %.2f, under its %d-day average %.2f" % (symbol, last, TREND_SESSIONS, sma)
+    return "ok", "%s closed %.2f, its %d-day average is %.2f" % (symbol, last, TREND_SESSIONS, sma)
 
 
 def plan_for(bar, orr, target_r, min_stop_pct):
@@ -468,6 +494,26 @@ class Alpaca:
         bs = self.data.get_stock_bars(req)
         return {sym: float(bars[-1].close) for sym, bars in bs.data.items() if bars}
 
+    def daily_closes(self, symbol, day, sessions=TREND_SESSIONS):
+        """Daily closes of the sessions before `day`, oldest first, at least `sessions` of them when the history
+        is there. The consolidated tape first (the official close; a daily bar of an earlier day is old enough
+        for the free plan), the configured feed if that is refused."""
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+        from alpaca.data.enums import DataFeed
+        start = dt.datetime.combine(day - dt.timedelta(days=int(sessions * 1.6) + 15), dt.time(0, 0), tzinfo=NY)
+        end = dt.datetime.combine(day, dt.time(0, 0), tzinfo=NY)
+        err = None
+        for feed in dict.fromkeys(("sip", self.feed)):
+            try:
+                req = StockBarsRequest(symbol_or_symbols=[symbol], timeframe=TimeFrame.Day, feed=DataFeed(feed),
+                                       start=start.astimezone(dt.timezone.utc), end=end.astimezone(dt.timezone.utc))
+                bars = self.data.get_stock_bars(req).data.get(symbol) or []
+                return [float(b.close) for b in bars if b.timestamp.astimezone(NY).date() < day]
+            except Exception as e:
+                err = e
+        raise err
+
     def submit_bracket(self, symbol, qty, stop, target, client_id):
         from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest
         from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
@@ -559,6 +605,7 @@ class Session:
         self.state = read_json(paths.state) or {}
         self.trades = self.state.setdefault(self.date, {})   # symbol -> dict
         self.prev_close = None      # symbol -> yesterday's close, fetched once, for the gap feature
+        self.trend = None           # ("ok" | "skip", reason) of the trend filter, read once a day
 
     def save(self):
         write_json(self.paths.state, self.state)
@@ -576,6 +623,25 @@ class Session:
                          if "order_id" in t and not t.get("exit_filled")), 2)
 
     # ---- entries
+
+    def trend_ok(self):
+        """True when the trend filter is off or passes. The daily closes are read once; a read that fails is
+        tried again on the next poll and counts as "no entries" until it succeeds."""
+        mode = self.auto.get("trend_filter") or ""
+        if not mode:
+            return True
+        if self.trend is None:
+            msym = self.auto.get("market_symbol", "SPY")
+            try:
+                self.trend = trend_check(mode, self.b.daily_closes(msym, self.day), msym)
+            except Exception as e:
+                if not getattr(self, "_trend_warned", False):
+                    self.say("trend filter: cannot read the daily closes of %s (%s); no entries until it can" % (msym, e))
+                    self._trend_warned = True
+                return False
+            verdict, why = self.trend
+            self.say("NO ENTRIES TODAY (%s)" % why if verdict == "skip" else "trend filter ok: %s" % why)
+        return self.trend[0] == "ok"
 
     def scan_once(self, now):
         symbols = [s for s in self.auto["symbols"] if s not in self.trades]
@@ -956,13 +1022,15 @@ class Session:
     # ---- the day
 
     def run(self):
-        mf = self.auto.get("market_filter")
-        self.say("autotrader %s: %s, %d symbols, entries %s-%s, flat by %s%s"
+        mf, tf = self.auto.get("market_filter"), self.auto.get("trend_filter")
+        self.say("autotrader %s: %s, %d symbols, entries %s-%s, flat by %s%s%s"
                  % (self.date, "PAPER" if self.paper else "LIVE", len(self.auto["symbols"]), self.auto["entry_from"],
                     self.auto["entry_until"], hm(self.flat_by),
-                    (", market filter %s on %s" % (mf, self.auto.get("market_symbol", "SPY"))) if mf else ""))
+                    (", market filter %s on %s" % (mf, self.auto.get("market_symbol", "SPY"))) if mf else "",
+                    (", trend filter %s" % tf) if tf else ""))
         self.follow_up_earlier(self.now_fn())
         self.close_leftovers(self.now_fn())
+        self.trend_ok()
         while True:
             now = self.now_fn()
             if self.stop_requested():
@@ -976,7 +1044,8 @@ class Session:
                 # Every poll, not once per 5-minute slot: a bar Alpaca publishes a few seconds late is then
                 # still seen inside its own slot. A symbol already in self.trades is never scanned again.
                 try:
-                    self.scan_once(now)
+                    if self.trend_ok():
+                        self.scan_once(now)
                 except Exception as e:
                     self.say("scan failed: %s" % e, quiet=True)
             live = [t for t in self.trades.values() if "order_id" in t and not t.get("exit_filled")]
@@ -1023,6 +1092,11 @@ def cmd_check(a, paths):
         cfg.get("flat_by", "15:55"), auto["feed"],
         ("%s on %s" % (auto["market_filter"], auto["market_symbol"])) if auto["market_filter"] else "off"))
     b = Alpaca(paper, auto["feed"])
+    if auto["trend_filter"]:
+        verdict, why = trend_check(auto["trend_filter"], b.daily_closes(auto["market_symbol"], now_ny().date()), auto["market_symbol"])
+        print("trend filter %s: %s" % (auto["trend_filter"], "entries allowed, " + why if verdict == "ok" else "NO ENTRIES, " + why))
+    else:
+        print("trend filter: off")
     acct = b.account()
     print("account: %s, cash $%.2f, equity $%.2f, buying power $%.2f" % (acct["status"], acct["cash"], acct["equity"],
                                                                         acct["buying_power"]))

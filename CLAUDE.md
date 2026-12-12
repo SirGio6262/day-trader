@@ -119,6 +119,15 @@ network policy allows them. The daily run happens on Sergey's own machine.
   `"allow_crypto": false` and `"allow_options": false`. A crypto adaptation,
   if ever, is a separate branch and only after the stock version passes the
   journal gate.
+- **2026-12-11, trade with the trend only.** Sergey's rule: in a bear
+  trend we trade from the short side, and if we cannot short we do not
+  trade; a long-only rule trades only while the uptrend is confirmed. Bear
+  trend is defined as SPY's last daily close under its 200-day average.
+  The autotrader enforces it with `"trend_filter": "spy_below_sma200"` in
+  the `autotrader` block of `trader/config.json`: no entries at all on such
+  a day. Every rule, study or config proposal has to respect it. Shorting
+  stays off (`allow_short` is refused by the autotrader) until Sergey
+  orders a short rule as a change of its own.
 - **2026-10-28, unattended execution on a VPS.** Sergey cannot watch the
   session, so orders are placed by `autotrader/autotrader.py`, a
   deterministic Python process, not by Claude. Claude never places orders
