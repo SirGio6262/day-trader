@@ -62,7 +62,8 @@ optional `autotrader` block:
   "feed": "iex",
   "use_scanner_watchlist": false,
   "market_filter": "",
-  "market_symbol": "SPY"
+  "market_symbol": "SPY",
+  "trend_filter": ""
 }
 ```
 
@@ -71,6 +72,22 @@ exchange only, 200 calls a minute). `sip` is the full tape and needs the
 $99 a month Algo Trader Plus plan; consider it only after the journal gate.
 `use_scanner_watchlist: true` reads `trader/watchlist.json` from
 `/trader-scanner daily` if you run the scanner pre-market by cron.
+
+`trend_filter: "spy_below_sma200"` turns the whole day off when
+`market_symbol`'s last daily close is under the mean of its last 200
+daily closes (a close exactly on the mean is not under it). The closes
+are read once, before the first scan; the log says `NO ENTRIES TODAY
+(trend filter: SPY closed ..., under its 200-day average ...)` or `trend
+filter ok: ...`, and `autotrader.py check` prints the same reading. If
+the closes cannot be read there are no entries until they can. Positions
+carried from an earlier day are still followed up and closed. The default
+is off (`""`). This is Sergey's rule of 2026-12-11: a long-only rule
+trades only in a confirmed uptrend and stands aside in a bear trend. It
+is a decision, not a backtest result: over 2020-09 to 2026-11 the long
+signals on days with SPY under its 200-day average were not worse than
+the rest (exp14), while the paper record through 2026-12-11 had -0.41 R
+a trade under it (49 trades, 11 days) against +0.03 R above (76 trades,
+16 days). `backtest.py` does not apply this filter.
 
 `market_filter: "spy_below_range_low"` skips a breakout when, on the same
 5-minute bar that gave the signal, `market_symbol` closed under the low
