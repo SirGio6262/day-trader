@@ -297,6 +297,54 @@ class RuleTest(unittest.TestCase):
         self.assertEqual((qty, limit), (1, "cash after the buffer"))
 
 
+class NotifyTest(unittest.TestCase):
+    def test_short_message_is_one_part(self):
+        self.assertEqual(at.telegram_chunks("NO ENTRIES TODAY"), ["NO ENTRIES TODAY"])
+        self.assertEqual(at.telegram_chunks(""), [])
+
+    def test_long_report_is_split_at_line_ends(self):
+        lines = ["excluded trade %03d: trend filter, SPY under its 200-day average" % i for i in range(130)]
+        text = "\n".join(lines)
+        self.assertGreater(len(text), 4096)
+        parts = at.telegram_chunks(text)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(p) <= at.TELEGRAM_LIMIT for p in parts))
+        self.assertEqual("\n".join(parts), text)          # nothing lost, no line cut in two
+
+    def test_one_huge_line_is_cut(self):
+        parts = at.telegram_chunks("head\n" + "x" * 9000 + "\ntail")
+        self.assertTrue(all(len(p) <= at.TELEGRAM_LIMIT for p in parts))
+        self.assertEqual("".join(parts).replace("\n", ""), "head" + "x" * 9000 + "tail")
+
+    def test_notify_sends_every_part(self):
+        d = tempfile.mkdtemp()
+        sent = []
+
+        class Resp:
+            def read(self):
+                return b"{}"
+
+        def fake(url, data=None, timeout=None):
+            sent.append(at.urllib.parse.parse_qs(data.decode())["text"][0])
+            return Resp()
+
+        real = at.urllib.request.urlopen
+        os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"] = "t", "1"
+        at.urllib.request.urlopen = fake
+        try:
+            text = "\n".join("line %04d %s" % (i, "y" * 60) for i in range(120))
+            with redirect_stdout(io.StringIO()):
+                at.notify(at.Paths(os.path.join(d, "trader")), text)
+        finally:
+            at.urllib.request.urlopen = real
+            os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            os.environ.pop("TELEGRAM_CHAT_ID", None)
+            shutil.rmtree(d)
+        self.assertGreater(len(sent), 1)
+        self.assertTrue(all(len(p) <= 4096 for p in sent))
+        self.assertEqual("\n".join(sent), text)
+
+
 class RiskTest(unittest.TestCase):
     cfg = {"budget": 5000, "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3,
            "min_reward_risk": 1.0, "no_entries_before": "09:45", "no_entries_after": "15:30", "blocked": ["GME"]}

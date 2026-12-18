@@ -33,7 +33,8 @@ What it does, in order, every trading day (New York time):
    minutes at worst, however many positions are open. If a symbol still cannot be closed, Alpaca's close-all
    (cancel every order, liquidate everything) is the last resort; a
    partially filled entry is closed for what filled.
-6. Prints the journal report and sends it to Telegram if configured.
+6. Prints the journal report and sends it to Telegram if configured, in
+   several messages when it is over Telegram's 4,096-character limit.
 
 `trader/STOP` (any content) stops new entries and flattens at once. Delete
 the file to allow trading again.
