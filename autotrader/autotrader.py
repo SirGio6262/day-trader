@@ -425,6 +425,30 @@ def log_fill(paths, now, date, symbol, side, qty, price, note=None, extra=None):
 
 # ---------------------------------------------------------------- notifications and logging
 
+TELEGRAM_LIMIT = 4000   # Telegram refuses a message over 4096 characters with HTTP 400; keep a margin
+
+
+def telegram_chunks(text, limit=TELEGRAM_LIMIT):
+    """Split a message into parts of at most `limit` characters, at line ends where it can. 2026-12-14: the journal
+    report grew to 7,901 characters (one line per excluded trade) and the evening message stopped arriving."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:          # one line longer than a whole message: cut it
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + 1 + len(line) > limit:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = cur + "\n" + line if cur else line
+    if cur.strip():
+        parts.append(cur)
+    return parts
+
+
 def notify(paths, text, quiet=False):
     line = "%s  %s" % (ny_iso(now_ny()), text)
     os.makedirs(os.path.dirname(paths.log), exist_ok=True)
@@ -435,8 +459,9 @@ def notify(paths, text, quiet=False):
     tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if tok and chat and not quiet:
         try:
-            data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
-            urllib.request.urlopen("https://api.telegram.org/bot%s/sendMessage" % tok, data=data, timeout=5).read()
+            for part in telegram_chunks(text):
+                data = urllib.parse.urlencode({"chat_id": chat, "text": part}).encode()
+                urllib.request.urlopen("https://api.telegram.org/bot%s/sendMessage" % tok, data=data, timeout=5).read()
         except Exception as e:  # a failed notification never stops the trading loop
             with open(paths.log, "a", encoding="utf-8") as fh:
                 fh.write("%s  telegram failed: %s\n" % (ny_iso(now_ny()), e))
